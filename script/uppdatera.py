@@ -145,6 +145,39 @@ def _html_till_text(h):
     return t.replace("\xa0", " ").replace("\u200b", "")
 
 
+MAN_ALLA = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "maj": 5, "jun": 6, "jul": 7, "aug": 8,
+            "sep": 9, "oct": 10, "okt": 10, "nov": 11, "dec": 12}
+
+
+def ursprungligt_datum(texter, fallback):
+    """Vidarebefordrade mejl: hämta datumet då Unikum skickade mejlet ur raden 'Date:'/'Datum:' i texten."""
+    for t in texter:
+        for rad in t.split("\n")[:60]:
+            m = re.match(r"\s*\*?(date|datum|skickat|sent)\*?:\s*(.+)$", rad.strip(), re.I)
+            if not m:
+                continue
+            v = m.group(2)
+            md = re.search(r"(\d{1,2})\s+([a-zåäö]{3})[a-zåäö]*\.?,?\s+(\d{4})", v, re.I) or None
+            mm = re.search(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})", v, re.I)
+            try:
+                if md and md.group(2).lower()[:3] in MAN_ALLA:
+                    d = dt.date(int(md.group(3)), MAN_ALLA[md.group(2).lower()[:3]], int(md.group(1)))
+                elif mm and mm.group(1).lower()[:3] in MAN_ALLA:
+                    d = dt.date(int(mm.group(3)), MAN_ALLA[mm.group(1).lower()[:3]], int(mm.group(2)))
+                else:
+                    continue
+            except ValueError:
+                continue
+            tm = re.search(r"(\d{1,2})[:.](\d{2})\s*(am|pm)?", v, re.I)
+            h, mi = (int(tm.group(1)), int(tm.group(2))) if tm else (12, 0)
+            if tm and tm.group(3):
+                h = h % 12 + (12 if tm.group(3).lower() == "pm" else 0)
+            ny = dt.datetime(d.year, d.month, d.day, h, mi, tzinfo=TZ)
+            if ny < fallback:
+                return ny
+    return fallback
+
+
 def _norm(t):
     return re.sub(r"\s+", " ", (t or "").replace("\xa0", " ")).strip().lower()
 
@@ -215,6 +248,7 @@ def hamta_unikum(adress, losen, barn, dagar=14):
         except Exception:  # noqa: BLE001
             datum = dt.datetime.now(TZ)
         texter = texter_ur_mejl(msg)
+        datum = ursprungligt_datum(texter, datum)
         grupper, kropp, hur = "", "", ""
         for t in texter:  # prova vanlig text först, sedan HTML-versionen
             grupper, kropp = tolka_unikum(rubrik, t)
@@ -271,7 +305,9 @@ def _allmail_mapp(m):
 AI_INSTRUKTION = """Du hjälper en förälder inför förskolelämning. Nedan finns inlägg från förskolans Unikum (senaste veckan) och dagens datum.
 "dagens_datum" är den dag föräldern förbereder sig för (lämning den dagen).
 Svara ENDAST med JSON: {"inlagg":[{"id":"...","typ":"gor"|"info","kort":"...","galler_datum":"YYYY-MM-DD"|null}],
- "punkter":[{"text":"...","viktig":true|false}]}
+ "punkter":[{"text":"...","viktig":true|false,"id":"inläggets id","galler_datum":"YYYY-MM-DD"|null}]}
+VIKTIGT om tid: relativa uttryck ("på tisdag", "kommande tisdag", "nästa vecka", "imorgon") räknas från inläggets "skickat"-datum,
+inte från dagens_datum. "Kommande tisdag" = första tisdagen EFTER skickat-datumet.
 - "gor": föräldern behöver göra, ta med eller tänka på något (ombyte, matsäck, stängt, utflykt, fotografering, ledig dag, blanketter).
 - "info": bra att veta men ingen åtgärd.
 - "kort": max 110 tecken på svenska, konkret, utan hälsningsfraser. Börja med det viktigaste.
@@ -287,13 +323,16 @@ Ta med alla inlägg i "inlagg".
 - Ordning: 1) något föräldern måste göra eller ta med på dagens_datum eller nästa dag, 2) stängt/ändrade tider,
   3) pågående sjukdom eller smitta på förskolan (skickat senaste 3 dagarna), 4) kommande händelser senaste veckan.
 - Ta INTE med händelser som redan har varit före dagens_datum, och inte allmänna veckobrev utan åtgärd.
+- Varje punkt ska ha "id" (inlägget den kommer från) och "galler_datum" (händelsens datum, null om ingen händelse).
 - "viktig": true bara för sådant som kräver handling på dagens_datum eller dagen efter, eller stängt/smitta. Övrigt false.
 - Skriv datum som veckodag (t.ex. "på fredag") när det hjälper."""
 
 
 def ai_sammanfatta(inlagg, dag, nyckel, modell):
     data = {"dagens_datum": dag.isoformat(),
-            "inlagg": [{"id": x["id"], "skickat": x["datum"][:10], "rubrik": x["rubrik"], "text": x["text"]} for x in inlagg]}
+            "dagens_veckodag": VECKODAGAR[dag.weekday()],
+            "inlagg": [{"id": x["id"], "skickat": x["datum"][:10] + " (" + VECKODAGAR[dt.date.fromisoformat(x["datum"][:10]).weekday()] + ")",
+                        "rubrik": x["rubrik"], "text": x["text"]} for x in inlagg]}
     kropp = json.dumps({"model": modell, "max_tokens": 1500,
                         "messages": [{"role": "user", "content": AI_INSTRUKTION + "\n\n" + json.dumps(data, ensure_ascii=False)}]}).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=kropp, method="POST", headers={
@@ -303,8 +342,9 @@ def ai_sammanfatta(inlagg, dag, nyckel, modell):
     text = "".join(b.get("text", "") for b in svar.get("content", []))
     text = text[text.find("{"): text.rfind("}") + 1]
     svar_json = json.loads(text)
-    punkter = [{"text": str(p.get("text", ""))[:90], "viktig": bool(p.get("viktig"))}
-               for p in svar_json.get("punkter", []) if p.get("text")][:3]
+    punkter = [{"text": str(p.get("text", ""))[:90], "viktig": bool(p.get("viktig")),
+                "id": p.get("id"), "galler_datum": p.get("galler_datum")}
+               for p in svar_json.get("punkter", []) if p.get("text")]
     return {x["id"]: x for x in svar_json.get("inlagg", [])}, punkter
 
 
@@ -338,6 +378,26 @@ def paminnelser(text):
         if poang >= 2:
             ut.append((poang, m.rstrip(".!") + "."))
     return [m for _, m in sorted(ut, key=lambda x: -x[0])]
+
+
+def filtrera_punkter(punkter, inlagg, dag):
+    """Släng punkter om sådant som redan har varit, oavsett vad AI:n tyckte."""
+    skickat = {x["id"]: dt.date.fromisoformat(x["datum"][:10]) for x in inlagg}
+    ut = []
+    for p in punkter or []:
+        try:
+            g = dt.date.fromisoformat(p["galler_datum"]) if p.get("galler_datum") else None
+        except ValueError:
+            g = None
+        s = skickat.get(p.get("id"))
+        if g and g < dag:
+            continue  # händelsen har varit
+        if not g and s and (dag - s).days > 3:
+            continue  # gammal information utan datum
+        if s and (dag - s).days > 21:
+            continue  # för gammalt inlägg oavsett
+        ut.append({"text": p["text"], "viktig": p["viktig"]})
+    return ut[:3]
 
 
 def valj_inlagg(inlagg, ai, dag):
@@ -586,6 +646,11 @@ def main():
                 except Exception as e:  # noqa: BLE001
                     fel.append("ai"); logg("AI:", e)
             unikum = valj_inlagg(rå, ai, dag)
+            if punkter is not None:
+                fore = len(punkter)
+                punkter = filtrera_punkter(punkter, rå, dag)
+                if fore != len(punkter):
+                    logg(f"AI: {fore - len(punkter)} punkt(er) borttagna eftersom de gällde passerade datum")
         except Exception as e:  # noqa: BLE001
             fel.append("unikum"); logg("Unikum/Gmail:", e)
 
