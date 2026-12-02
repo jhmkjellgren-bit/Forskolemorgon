@@ -318,10 +318,11 @@ inte från dagens_datum. "Kommande tisdag" = första tisdagen EFTER skickat-datu
 Ta med alla inlägg i "inlagg".
 
 "punkter" är det som visas överst på föräldrarnas morgonskärm. Prioritera hårt:
-- Högst 3 punkter, gärna färre. Inga punkter alls om inget är aktuellt (tom lista).
+- Ge upp till 5 punkter i prioritetsordning (appen visar de 3 första som fortfarande är aktuella). Tom lista om inget är aktuellt.
 - Varje punkt max 70 tecken, en sak per punkt, skriven som en snabb notis. Ingen hälsning, ingen rubrik-upprepning.
 - Ordning: 1) något föräldern måste göra eller ta med på dagens_datum eller nästa dag, 2) stängt/ändrade tider,
-  3) pågående sjukdom eller smitta på förskolan (skickat senaste 3 dagarna), 4) kommande händelser senaste veckan.
+  3) pågående sjukdom eller smitta på förskolan (skickat senaste 5 dagarna),
+  4) kommande händelser de närmaste 14 dagarna (t.ex. Lucia, Nobeldagen, julfest), även om inlägget skickades för flera veckor sedan.
 - Ta INTE med händelser som redan har varit före dagens_datum, och inte allmänna veckobrev utan åtgärd.
 - Varje punkt ska ha "id" (inlägget den kommer från) och "galler_datum" (händelsens datum, null om ingen händelse).
 - "viktig": true bara för sådant som kräver handling på dagens_datum eller dagen efter, eller stängt/smitta. Övrigt false.
@@ -381,22 +382,27 @@ def paminnelser(text):
 
 
 def filtrera_punkter(punkter, inlagg, dag):
-    """Släng punkter om sådant som redan har varit, oavsett vad AI:n tyckte."""
+    """Släng punkter om sådant som redan har varit eller ligger långt fram, oavsett vad AI:n tyckte."""
     skickat = {x["id"]: dt.date.fromisoformat(x["datum"][:10]) for x in inlagg}
     ut = []
-    for p in punkter or []:
+    for nr, p in enumerate(punkter or [], 1):
         try:
             g = dt.date.fromisoformat(p["galler_datum"]) if p.get("galler_datum") else None
         except ValueError:
             g = None
         s = skickat.get(p.get("id"))
+        skal = None
         if g and g < dag:
-            continue  # händelsen har varit
-        if not g and s and (dag - s).days > 3:
-            continue  # gammal information utan datum
-        if s and (dag - s).days > 21:
-            continue  # för gammalt inlägg oavsett
-        ut.append({"text": p["text"], "viktig": p["viktig"]})
+            skal = "datumet har passerat"
+        elif g and (g - dag).days > 14:
+            skal = "mer än 14 dagar bort"
+        elif not g and s and (dag - s).days > 5:
+            skal = "info utan datum, äldre än 5 dagar"
+        elif s and (dag - s).days > 45:
+            skal = "inlägget är för gammalt"
+        logg(f"  punkt {nr}: gäller {g or '–'}, inlägg {s or '?'} → {'med' if not skal and len(ut) < 3 else ('borttagen: ' + skal if skal else 'får inte plats')}")
+        if not skal:
+            ut.append({"text": p["text"], "viktig": p["viktig"]})
     return ut[:3]
 
 
