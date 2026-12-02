@@ -221,7 +221,7 @@ def barn_for(grupper, barn):
     return [b["namn"] for b in barn if _norm(b["grupp"]) and _norm(b["grupp"]) in g]
 
 
-def hamta_unikum(adress, losen, barn, dagar=14):
+def hamta_unikum(adress, losen, barn, dagar=30):
     m = imaplib.IMAP4_SSL("imap.gmail.com")
     m.login(adress, losen)
     mapp = _allmail_mapp(m)
@@ -236,7 +236,7 @@ def hamta_unikum(adress, losen, barn, dagar=14):
     ids = data[0].split() if typ == "OK" and data and data[0] else []
     ut, utanfor, ej_inlagg = [], 0, 0
     traff_per_barn = [0] * len(barn)
-    for i in ids[-30:]:
+    for i in ids[-40:]:
         typ, d = m.fetch(i, "(RFC822)")
         if typ != "OK":
             continue
@@ -304,13 +304,14 @@ def _allmail_mapp(m):
 # ---------- AI-sammanfattning ----------
 AI_INSTRUKTION = """Du hjälper en förälder inför förskolelämning. Nedan finns inlägg från förskolans Unikum (senaste veckan) och dagens datum.
 "dagens_datum" är den dag föräldern förbereder sig för (lämning den dagen).
-Svara ENDAST med JSON: {"inlagg":[{"id":"...","typ":"gor"|"info","kort":"...","galler_datum":"YYYY-MM-DD"|null}],
- "punkter":[{"text":"...","viktig":true|false,"id":"inläggets id","galler_datum":"YYYY-MM-DD"|null}]}
+Svara ENDAST med JSON, med "punkter" FÖRST:
+{"punkter":[{"text":"...","viktig":true|false,"id":"inläggets id","galler_datum":"YYYY-MM-DD"|null}],
+ "inlagg":[{"id":"...","typ":"gor"|"info","kort":"...","galler_datum":"YYYY-MM-DD"|null}]}
 VIKTIGT om tid: relativa uttryck ("på tisdag", "kommande tisdag", "nästa vecka", "imorgon") räknas från inläggets "skickat"-datum,
 inte från dagens_datum. "Kommande tisdag" = första tisdagen EFTER skickat-datumet.
 - "gor": föräldern behöver göra, ta med eller tänka på något (ombyte, matsäck, stängt, utflykt, fotografering, ledig dag, blanketter).
 - "info": bra att veta men ingen åtgärd.
-- "kort": max 110 tecken på svenska, konkret, utan hälsningsfraser. Börja med det viktigaste.
+- "kort": max 90 tecken på svenska, konkret, utan hälsningsfraser. Börja med det viktigaste.
 - Långa veckobrev: leta efter inbjudningar, påminnelser och datum som gömmer sig i texten (t.ex. "Glöm inte att vi på måndag bjuder in till bokcafé").
   Finns något sådant är inlägget "gor" och "kort" ska handla om just det, inte om veckans aktiviteter.
 - "galler_datum": datum för en kommande händelse eller deadline som inlägget handlar om (t.ex. bokcafé, stängt, utflykt), annars null.
@@ -333,16 +334,26 @@ def ai_sammanfatta(inlagg, dag, nyckel, modell):
     data = {"dagens_datum": dag.isoformat(),
             "dagens_veckodag": VECKODAGAR[dag.weekday()],
             "inlagg": [{"id": x["id"], "skickat": x["datum"][:10] + " (" + VECKODAGAR[dt.date.fromisoformat(x["datum"][:10]).weekday()] + ")",
-                        "rubrik": x["rubrik"], "text": x["text"]} for x in inlagg]}
-    kropp = json.dumps({"model": modell, "max_tokens": 1500,
+                        "rubrik": x["rubrik"], "text": x["text"][:3000]} for x in inlagg]}
+    kropp = json.dumps({"model": modell, "max_tokens": 6000,
                         "messages": [{"role": "user", "content": AI_INSTRUKTION + "\n\n" + json.dumps(data, ensure_ascii=False)}]}).encode()
     req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=kropp, method="POST", headers={
         "x-api-key": nyckel, "anthropic-version": "2023-06-01", "content-type": "application/json"})
     with urllib.request.urlopen(req, timeout=60) as r:
         svar = json.loads(r.read().decode())
     text = "".join(b.get("text", "") for b in svar.get("content", []))
+    if svar.get("stop_reason") == "max_tokens":
+        logg("AI: svaret blev för långt och klipptes – försöker rädda punkterna")
+    hel = text
     text = text[text.find("{"): text.rfind("}") + 1]
-    svar_json = json.loads(text)
+    try:
+        svar_json = json.loads(text)
+    except json.JSONDecodeError:
+        # Rädda åtminstone punkterna (de kommer först i svaret)
+        m = re.search(r'"punkter"\s*:\s*(\[.*?\])\s*,\s*"inlagg"', hel, re.S)
+        if not m:
+            raise
+        svar_json = {"punkter": json.loads(m.group(1)), "inlagg": []}
     punkter = [{"text": str(p.get("text", ""))[:90], "viktig": bool(p.get("viktig")),
                 "id": p.get("id"), "galler_datum": p.get("galler_datum")}
                for p in svar_json.get("punkter", []) if p.get("text")]
