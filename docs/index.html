@@ -77,6 +77,8 @@ ul.kommande .vem{display:block;font-size:12px;color:var(--muted)}
 ul.vecka{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
 ul.vecka li{display:grid;grid-template-columns:4.2em 1fr;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
 ul.vecka li:first-child{border-top:0}
+.menynotis{margin:0;background:var(--surface);border:1px dashed var(--line);border-radius:12px;padding:10px 14px;font-size:14px;color:var(--fg)}
+.menynotis b{font-weight:600}
 ul.vecka li.nu{font-weight:600}
 ul.vecka .d{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
 ul.vecka .l{display:block;font-size:12px;font-weight:400;color:var(--muted)}
@@ -132,6 +134,8 @@ ul.vecka .l{display:block;font-size:12px;font-weight:400;color:var(--muted)}
     <ul class="vecka" id="middagVecka5"></ul>
     <p class="note" id="sasong"></p>
   </section>
+
+  <p class="menynotis" id="menynotis" hidden></p>
 
   <p class="note" id="footer"></p>
 </div>
@@ -288,8 +292,16 @@ function render(d){
     $("klader").hidden=!v.tips.length;
     if(v.tips.length)$("klader").textContent="Klädtips: "+v.tips.join(", ")+".";
   }
+  // Påminnelse när meny-PDF:en håller på att ta slut
+  const notis=$("menynotis");
+  let mt="";
+  if(!d.meny_slut)mt=d.matsedel?"":"<b>Ingen meny-PDF hittad.</b> Mejla veckans meny till appens Gmail.";
+  else{const kvar=dagarTill(d.datum,d.meny_slut);
+    if(kvar<0)mt=`<b>Menyn är slut</b> (räckte t.o.m. ${esc(kd(d.meny_slut))}). Mejla en ny meny-PDF.`;
+    else if(kvar<=4)mt=`<b>Menyn räcker t.o.m. ${esc(kd(d.meny_slut))}.</b> Dags att mejla en ny meny-PDF.`}
+  notis.hidden=!mt;notis.innerHTML=mt;
   const fel={vader:"väder",unikum:"Unikum/Gmail",ai:"AI-sammanfattningen",matsedel:"matsedeln",middag:"middagsförslagen"};
-  $("footer").textContent=`Uppdaterad ${d.hamtad}.`+(d.matsedel?"":" Ingen lunchmeny för dagen – mejla en ny meny-PDF.")+(d.fel?.length?" Kunde inte hämta: "+d.fel.map(f=>fel[f]||f).join(", ")+".":"");
+  $("footer").textContent=`Uppdaterad ${d.hamtad}.`+(d.matsedel||mt?"":" Ingen lunchmeny för dagen.")+(d.fel?.length?" Kunde inte hämta: "+d.fel.map(f=>fel[f]||f).join(", ")+".":"");
 }
 
 async function start(){
