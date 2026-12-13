@@ -542,11 +542,55 @@ def rensa_tabell(rader, dag):
     return kvar
 
 
+STOPPORD = {"barnen", "barn", "förskolan", "kommer", "gärna", "under", "efter", "mellan", "detta", "denna",
+            "dagen", "vecka", "veckan", "alla", "inför", "med", "till", "från", "påminnelse", "glöm", "inte"}
+
+
+def _ordstammar(text):
+    """Ord på minst 4 bokstäver, kapade till 5 tecken (Lucia/Luciafirande → 'lucia')."""
+    return {w[:5] for w in re.findall(r"[a-zåäö]{4,}", (text or "").lower()) if w not in STOPPORD}
+
+
+def samma_aktivitet(a, b):
+    """Två rader är samma aktivitet om de gäller samma datum och delar ett betydelsebärande ord."""
+    if a.get("start") != b.get("start"):
+        return False
+    if not a.get("start") and a["typ"] != b["typ"]:
+        return False
+    return bool(_ordstammar(a["aktivitet"]) & _ordstammar(b["aktivitet"]))
+
+
+def utan_dubletter(rader_med_nyckel):
+    """Behåller första förekomsten (listan ska redan vara sorterad med den bästa raden först)."""
+    ut = []
+    for nyckel_, r in rader_med_nyckel:
+        if any(samma_aktivitet(r, r2) for _, r2 in ut):
+            logg(f"  dubblett bortplockad: gäller {r.get('start') or '–'}, skickat {r['skickat']}")
+            continue
+        ut.append((nyckel_, r))
+    return ut
+
+
+def utan_dubblettmejl(poster):
+    """Samma mejl som kommit två gånger (t.ex. vidarebefordrat och direkt) räknas en gång."""
+    sett, ut = set(), []
+    for p in sorted(poster, key=lambda p: p["datum"]):
+        k = (_norm(p["rubrik"]), _norm(p["text"])[:300])
+        if k in sett:
+            continue
+        sett.add(k)
+        ut.append(p)
+    if len(ut) != len(poster):
+        logg(f"Unikum: {len(poster) - len(ut)} dubblettmejl bortplockade")
+    return ut
+
+
 def uppdatera_aktiviteter(poster, tillstand, dag, nyckel, modell):
     """Tolka nya meddelanden, uppdatera tabellen, ta fram gula rutans punkter och Unikum-kortets innehåll."""
     if tillstand.get("version") != TABELL_VERSION:
         tillstand = {"version": TABELL_VERSION, "tolkade": {}, "rader": [], "sammanfattning": {}}
     tolkade, rader, samm = tillstand["tolkade"], tillstand["rader"], tillstand["sammanfattning"]
+    poster = utan_dubblettmejl(poster)
     nya = [p for p in poster if p["id"] not in tolkade]
     logg(f"Aktiviteter: {len(nya)} nya meddelanden att tolka, {len(poster) - len(nya)} redan tolkade")
     tolkningar = {}
@@ -576,6 +620,7 @@ def uppdatera_aktiviteter(poster, tillstand, dag, nyckel, modell):
         if pr:
             kandidater.append((pr[0], r.get("start") or "9999", -dt.date.fromisoformat(r["skickat"]).toordinal(), pr[1], r))
     kandidater.sort(key=lambda x: x[:3])
+    kandidater = [k for k, _ in utan_dubletter([(k, k[4]) for k in kandidater])]
     punkter = []
     for prio, _, _, viktig, r in kandidater[:3]:
         nar = datum_text(dt.date.fromisoformat(r["start"]) if r.get("start") else None,
@@ -587,7 +632,10 @@ def uppdatera_aktiviteter(poster, tillstand, dag, nyckel, modell):
 
     # Unikum-kortet: kommande aktiviteter + senaste inläggen
     kommande = []
-    for r in sorted([r for r in rader if r.get("start")], key=lambda r: r["start"]):
+    typordning = {"stangt": 0, "gor": 1, "smitta": 2, "handelse": 3, "info": 4}
+    daterade = sorted([r for r in rader if r.get("start")],
+                      key=lambda r: (r["start"], typordning.get(r["typ"], 9), -dt.date.fromisoformat(r["skickat"]).toordinal()))
+    for _, r in utan_dubletter([(None, r) for r in daterade]):
         s_ = dt.date.fromisoformat(r["start"])
         if (s_ - dag).days <= 30:
             kommande.append({"aktivitet": r["aktivitet"], "nar": datum_text(s_, dt.date.fromisoformat(r["slut"]), dag),
