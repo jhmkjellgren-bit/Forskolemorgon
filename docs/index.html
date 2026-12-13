@@ -66,6 +66,20 @@ section.card{background:var(--surface);border:1px solid var(--line);border-radiu
 .msg b{font-weight:600}
 .pill{display:inline-block;font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;border-radius:6px;padding:1px 7px;margin-right:6px;background:var(--rain-soft);color:var(--rain)}
 .empty,.note{color:var(--muted);font-size:14px;margin:0}
+.sub3{font-family:var(--body);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin:2px 0 6px}
+ul.kommande{list-style:none;margin:0 0 6px;padding:0;display:flex;flex-direction:column;gap:6px}
+ul.kommande li{display:grid;grid-template-columns:7.5em 1fr;gap:10px;align-items:baseline}
+ul.kommande .nar{font-size:13px;font-weight:600;color:var(--rain);font-variant-numeric:tabular-nums}
+ul.kommande .vem{display:block;font-size:12px;color:var(--muted)}
+.middag .idag{background:var(--bg);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:3px}
+.middag .lbl{font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.middag .forslag{margin:0;font-family:var(--display);font-size:20px;line-height:1.25;font-weight:700}
+ul.vecka{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
+ul.vecka li{display:grid;grid-template-columns:4.2em 1fr;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
+ul.vecka li:first-child{border-top:0}
+ul.vecka li.nu{font-weight:600}
+ul.vecka .d{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+ul.vecka .l{display:block;font-size:12px;font-weight:400;color:var(--muted)}
 .err{color:var(--warn);font-size:13px;margin:0}
 .lock{max-width:360px;margin:12vh auto 0;display:flex;flex-direction:column;gap:12px}
 .lock input{font:inherit;font-size:17px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--surface);color:var(--fg)}
@@ -90,7 +104,12 @@ section.card{background:var(--surface);border:1px solid var(--line);border-radiu
   <div class="brief" id="brief" aria-live="polite"></div>
 
   <section class="card">
-    <div class="head"><h2>Från Unikum</h2><span class="src">senaste veckan</span></div>
+    <div class="head"><h2>Från Unikum</h2></div>
+    <div id="kommande" hidden>
+      <h3 class="sub3">Kommande</h3>
+      <ul class="kommande" id="kommandeLista"></ul>
+    </div>
+    <h3 class="sub3">Senaste veckan</h3>
     <div class="msgs" id="unikum"></div>
   </section>
 
@@ -101,6 +120,17 @@ section.card{background:var(--surface);border:1px solid var(--line);border-radiu
     <div class="windows" id="windows"></div>
     <div class="chart" id="chart"></div>
     <p class="note" id="klader" hidden></p>
+  </section>
+
+  <section class="card middag" id="middagCard" hidden>
+    <div class="head"><h2>Middag</h2><span class="src" id="middagVecka"></span></div>
+    <div class="idag">
+      <span class="lbl">Dagens middagsförslag</span>
+      <p class="forslag" id="middagIdag"></p>
+      <p class="note" id="middagVarfor"></p>
+    </div>
+    <ul class="vecka" id="middagVecka5"></ul>
+    <p class="note" id="sasong"></p>
   </section>
 
   <p class="note" id="footer"></p>
@@ -219,6 +249,23 @@ function render(d){
     <span>${esc(m.kort)}</span>
     <span class="meta">${esc((m.barn||[]).join(", "))}${m.galler_datum?" · gäller "+kd(m.galler_datum):""} · skickat ${kd(m.skickat)}</span></div>`).join("")
     :'<p class="empty">Inget nytt från förskolan.</p>';
+  // Kommande aktiviteter (från aktivitetstabellen)
+  const kom=d.aktiviteter||[];
+  $("kommande").hidden=!kom.length;
+  $("kommandeLista").innerHTML=kom.map(a=>`<li><span class="nar">${esc(a.nar)}</span><span>${esc(a.aktivitet)}<span class="vem">${esc((a.barn||[]).join(", "))}</span></span></li>`).join("");
+  // Middag
+  const md=d.middag;
+  if(!md||!md.dagar?.length){$("middagCard").hidden=true}
+  else{
+    $("middagCard").hidden=false;
+    const idag=md.dagar.find(x=>x.datum===d.datum);
+    $("middagIdag").textContent=idag?.forslag||"Inget förslag för den här dagen";
+    $("middagVarfor").textContent=idag?.varfor||"";
+    $("middagVecka").textContent="vecka "+(md.vecka.split("V")[1]||"");
+    $("middagVecka5").innerHTML=md.dagar.map(x=>`<li class="${x.datum===d.datum?"nu":""}"><span class="d">${esc(kd(x.datum))}</span><span>${esc(x.forslag)}${x.lunch?`<span class="l">Lunch: ${esc(lunch(x.lunch)||x.lunch)}</span>`:""}</span></li>`).join("");
+    const sg=md.sasong||{};const lista=[...(sg.gronsaker||[]),...(sg.fisk||[])];
+    $("sasong").textContent=lista.length?"I säsong nu: "+lista.join(", ")+".":"";
+  }
   // Väder
   if(!v){$("windows").innerHTML="";$("chart").innerHTML='<p class="empty">SMHI svarade inte vid senaste uppdateringen.</p>';$("klader").hidden=true}
   else{
@@ -241,7 +288,7 @@ function render(d){
     $("klader").hidden=!v.tips.length;
     if(v.tips.length)$("klader").textContent="Klädtips: "+v.tips.join(", ")+".";
   }
-  const fel={vader:"väder",unikum:"Unikum/Gmail",ai:"AI-sammanfattningen",matsedel:"matsedeln"};
+  const fel={vader:"väder",unikum:"Unikum/Gmail",ai:"AI-sammanfattningen",matsedel:"matsedeln",middag:"middagsförslagen"};
   $("footer").textContent=`Uppdaterad ${d.hamtad}.`+(d.matsedel?"":" Ingen lunchmeny för dagen – mejla en ny meny-PDF.")+(d.fel?.length?" Kunde inte hämta: "+d.fel.map(f=>fel[f]||f).join(", ")+".":"");
 }
 
