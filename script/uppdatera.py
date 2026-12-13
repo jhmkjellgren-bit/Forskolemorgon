@@ -302,64 +302,7 @@ def _allmail_mapp(m):
 
 
 # ---------- AI-sammanfattning ----------
-AI_INSTRUKTION = """Du hjälper en förälder inför förskolelämning. Nedan finns inlägg från förskolans Unikum (senaste veckan) och dagens datum.
-"dagens_datum" är den dag föräldern förbereder sig för (lämning den dagen).
-Svara ENDAST med JSON, med "punkter" FÖRST:
-{"punkter":[{"text":"...","viktig":true|false,"id":"inläggets id","galler_datum":"YYYY-MM-DD"|null}],
- "inlagg":[{"id":"...","typ":"gor"|"info","kort":"...","galler_datum":"YYYY-MM-DD"|null}]}
-VIKTIGT om tid: relativa uttryck ("på tisdag", "kommande tisdag", "nästa vecka", "imorgon") räknas från inläggets "skickat"-datum,
-inte från dagens_datum. "Kommande tisdag" = första tisdagen EFTER skickat-datumet.
-- "gor": föräldern behöver göra, ta med eller tänka på något (ombyte, matsäck, stängt, utflykt, fotografering, ledig dag, blanketter).
-- "info": bra att veta men ingen åtgärd.
-- "kort": max 90 tecken på svenska, konkret, utan hälsningsfraser. Börja med det viktigaste.
-- Långa veckobrev: leta efter inbjudningar, påminnelser och datum som gömmer sig i texten (t.ex. "Glöm inte att vi på måndag bjuder in till bokcafé").
-  Finns något sådant är inlägget "gor" och "kort" ska handla om just det, inte om veckans aktiviteter.
-- "galler_datum": datum för en kommande händelse eller deadline som inlägget handlar om (t.ex. bokcafé, stängt, utflykt), annars null.
-  Sätt null för allmän information utan händelse (t.ex. sjukdom på förskolan, veckobrev). Tolka "på fredag" utifrån inläggets datum.
-Ta med alla inlägg i "inlagg".
-
-"punkter" är det som visas överst på föräldrarnas morgonskärm. Prioritera hårt:
-- Ge upp till 5 punkter i prioritetsordning (appen visar de 3 första som fortfarande är aktuella). Tom lista om inget är aktuellt.
-- Varje punkt max 70 tecken, en sak per punkt, skriven som en snabb notis. Ingen hälsning, ingen rubrik-upprepning.
-- Ordning: 1) något föräldern måste göra eller ta med på dagens_datum eller nästa dag, 2) stängt/ändrade tider,
-  3) pågående sjukdom eller smitta på förskolan (skickat senaste 5 dagarna),
-  4) kommande händelser de närmaste 14 dagarna (t.ex. Lucia, Nobeldagen, julfest), även om inlägget skickades för flera veckor sedan.
-- Ta INTE med händelser som redan har varit före dagens_datum, och inte allmänna veckobrev utan åtgärd.
-- Varje punkt ska ha "id" (inlägget den kommer från) och "galler_datum" (händelsens datum, null om ingen händelse).
-- "viktig": true bara för sådant som kräver handling på dagens_datum eller dagen efter, eller stängt/smitta. Övrigt false.
-- Skriv datum som veckodag (t.ex. "på fredag") när det hjälper."""
-
-
-def ai_sammanfatta(inlagg, dag, nyckel, modell):
-    data = {"dagens_datum": dag.isoformat(),
-            "dagens_veckodag": VECKODAGAR[dag.weekday()],
-            "inlagg": [{"id": x["id"], "skickat": x["datum"][:10] + " (" + VECKODAGAR[dt.date.fromisoformat(x["datum"][:10]).weekday()] + ")",
-                        "rubrik": x["rubrik"], "text": x["text"][:3000]} for x in inlagg]}
-    kropp = json.dumps({"model": modell, "max_tokens": 6000,
-                        "messages": [{"role": "user", "content": AI_INSTRUKTION + "\n\n" + json.dumps(data, ensure_ascii=False)}]}).encode()
-    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=kropp, method="POST", headers={
-        "x-api-key": nyckel, "anthropic-version": "2023-06-01", "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        svar = json.loads(r.read().decode())
-    text = "".join(b.get("text", "") for b in svar.get("content", []))
-    if svar.get("stop_reason") == "max_tokens":
-        logg("AI: svaret blev för långt och klipptes – försöker rädda punkterna")
-    hel = text
-    text = text[text.find("{"): text.rfind("}") + 1]
-    try:
-        svar_json = json.loads(text)
-    except json.JSONDecodeError:
-        # Rädda åtminstone punkterna (de kommer först i svaret)
-        m = re.search(r'"punkter"\s*:\s*(\[.*?\])\s*,\s*"inlagg"', hel, re.S)
-        if not m:
-            raise
-        svar_json = {"punkter": json.loads(m.group(1)), "inlagg": []}
-    punkter = [{"text": str(p.get("text", ""))[:90], "viktig": bool(p.get("viktig")),
-                "id": p.get("id"), "galler_datum": p.get("galler_datum")}
-               for p in svar_json.get("punkter", []) if p.get("text")]
-    return {x["id"]: x for x in svar_json.get("inlagg", [])}, punkter
-
-
+# ---------- Unikum: aktivitetstabell ----------
 def forsta_mening(text):
     """Utan AI: första riktiga raden, utan hälsningsfras, max 110 tecken."""
     rader = [r.strip() for r in (text or "").split("\n") if r.strip()]
@@ -392,60 +335,273 @@ def paminnelser(text):
     return [m for _, m in sorted(ut, key=lambda x: -x[0])]
 
 
-def filtrera_punkter(punkter, inlagg, dag):
-    """Släng punkter om sådant som redan har varit eller ligger långt fram, oavsett vad AI:n tyckte."""
-    skickat = {x["id"]: dt.date.fromisoformat(x["datum"][:10]) for x in inlagg}
-    ut = []
-    for nr, p in enumerate(punkter or [], 1):
+TABELL_VERSION = 2
+TYPER = ("gor", "stangt", "smitta", "handelse", "info")
+VECKODAG_NR = {n: i for i, n in enumerate(VECKODAGAR)}
+KORT_DAG = ["mån", "tis", "ons", "tor", "fre", "lör", "sön"]
+
+
+def ai_anrop(prompt, nyckel, modell, max_tokens=4000):
+    """Ett anrop till Claude. Returnerar svarstexten."""
+    kropp = json.dumps({"model": modell, "max_tokens": max_tokens,
+                        "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=kropp, method="POST", headers={
+        "x-api-key": nyckel, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        svar = json.loads(r.read().decode())
+    if svar.get("stop_reason") == "max_tokens":
+        logg("AI: svaret blev för långt och klipptes")
+    return "".join(b.get("text", "") for b in svar.get("content", []))
+
+
+def json_ur(text):
+    return json.loads(text[text.find("{"): text.rfind("}") + 1])
+
+
+# ---- Datum: koden räknar själv ut datum ur tidsuttrycket när det går ----
+def los_datum(uttryck, skickat):
+    """Tolkar t.ex. 'fredag den 11/12', 'på måndag och tisdag nästa vecka', '14 dec', 'imorgon'.
+    Relativa uttryck räknas från dagen meddelandet skickades. Returnerar (start, slut) eller (None, None)."""
+    t = (uttryck or "").lower().replace("\xa0", " ")
+    if not t.strip():
+        return None, None
+    datum = []
+    for y, mo, d in re.findall(r"(\d{4})-(\d{2})-(\d{2})", t):
+        datum.append(dt.date(int(y), int(mo), int(d)))
+    for d, mo in re.findall(r"\b(\d{1,2})/(\d{1,2})\b", t):
         try:
-            g = dt.date.fromisoformat(p["galler_datum"]) if p.get("galler_datum") else None
+            datum.append(dt.date(_ar_for(int(mo), skickat), int(mo), int(d)))
         except ValueError:
-            g = None
-        s = skickat.get(p.get("id"))
-        skal = None
-        if g and g < dag:
-            skal = "datumet har passerat"
-        elif g and (g - dag).days > 14:
-            skal = "mer än 14 dagar bort"
-        elif not g and s and (dag - s).days > 5:
-            skal = "info utan datum, äldre än 5 dagar"
-        elif s and (dag - s).days > 45:
-            skal = "inlägget är för gammalt"
-        logg(f"  punkt {nr}: gäller {g or '–'}, inlägg {s or '?'} → {'med' if not skal and len(ut) < 3 else ('borttagen: ' + skal if skal else 'får inte plats')}")
-        if not skal:
-            ut.append({"text": p["text"], "viktig": p["viktig"]})
-    return ut[:3]
+            pass
+    for d1, d2, mo in re.findall(r"\b(\d{1,2})\s*[-–]\s*(\d{1,2})\s+(jan|feb|mar|apr|maj|jun|jul|aug|sep|okt|nov|dec)", t):
+        try:
+            m_nr = MAN_KORT[mo]
+            datum += [dt.date(_ar_for(m_nr, skickat), m_nr, int(d1)), dt.date(_ar_for(m_nr, skickat), m_nr, int(d2))]
+        except (ValueError, KeyError):
+            pass
+    for v in re.findall(r"\b(?:vecka|v\.?)\s*(\d{1,2})\b", t):
+        try:
+            ar = _ar_for(int(v), skickat, vecka=True)
+            datum += [dt.date.fromisocalendar(ar, int(v), 1), dt.date.fromisocalendar(ar, int(v), 5)]
+        except ValueError:
+            pass
+    for d, mo in re.findall(r"\b(\d{1,2})(?:e|:e)?\s+(jan|feb|mar|apr|maj|jun|jul|aug|sep|okt|nov|dec)[a-zåäö]*", t):
+        try:
+            m_nr = MAN_KORT[mo]
+            datum.append(dt.date(_ar_for(m_nr, skickat), m_nr, int(d)))
+        except (ValueError, KeyError):
+            pass
+    if not datum:
+        if re.search(r"\b(i ?dag)\b", t):
+            datum.append(skickat)
+        if re.search(r"\b(i ?morgon)\b", t):
+            datum.append(skickat + dt.timedelta(days=1))
+        dagar = re.findall(r"\b(måndag|tisdag|onsdag|torsdag|fredag|lördag|söndag)(?:en)?\b", t)
+        if dagar:
+            if re.search(r"nästa vecka|veckan efter", t):
+                bas = skickat - dt.timedelta(days=skickat.weekday()) + dt.timedelta(days=7)
+                datum += [bas + dt.timedelta(days=VECKODAG_NR[n]) for n in dagar]
+            else:
+                for n in dagar:  # första sådan veckodag EFTER skickat-dagen
+                    steg = (VECKODAG_NR[n] - skickat.weekday()) % 7 or 7
+                    datum.append(skickat + dt.timedelta(days=steg))
+    if not datum:
+        return None, None
+    return min(datum), max(datum)
 
 
-def valj_inlagg(inlagg, ai, dag):
-    """Behåll det som är relevant för måldagen."""
-    ut = []
-    for x in inlagg:
-        a = ai.get(x["id"], {}) if ai else {}
-        typ = a.get("typ", "info")
-        kort = a.get("kort")
-        if not a:
-            pam = paminnelser(x["text"])
-            if pam:
-                typ, kort = "gor", pam[0][:200]
-        kort = kort or forsta_mening(x["text"]) or x["rubrik"]
-        galler = a.get("galler_datum")
-        skickat = dt.date.fromisoformat(x["datum"][:10])
-        if galler:
-            try:
-                g = dt.date.fromisoformat(galler)
-                if g < dag and typ == "gor":
-                    continue  # händelsen har redan varit
-                if g < dag:
-                    galler = None  # info: visa ändå, enligt skickat-datum
-            except ValueError:
-                galler = None
-        if not galler and (dag - skickat).days > 7:
+def datum_text(start, slut, dag):
+    def en(d):
+        if d == dag:
+            return "idag"
+        if d == dag + dt.timedelta(days=1):
+            return "imorgon"
+        return f"{KORT_DAG[d.weekday()]} {d.day}/{d.month}"
+    if not start:
+        return ""
+    if slut and slut != start:
+        if start <= dag <= slut:
+            return f"pågår t.o.m. {en(slut)}"
+        return f"{en(start)}–{en(slut)}"
+    return en(start)
+
+
+# ---- AI: plocka ut aktiviteter ur nya meddelanden (varje meddelande tolkas en gång) ----
+EXTRAHERA = """Du läser inlägg från en svensk förskolas Unikum. Plocka ut det en förälder behöver veta.
+För VARJE inlägg, svara med:
+{"id":"...","sammanfattning":"max 90 tecken","aktiviteter":[{"aktivitet":"max 60 tecken, kort notis",
+ "tidsuttryck":"EXAKT citat ur texten som säger när, eller \\"\\"","datum":"YYYY-MM-DD"|null,"slut":"YYYY-MM-DD"|null,
+ "typ":"gor"|"stangt"|"smitta"|"handelse"|"info"}]}
+
+Regler:
+- Datum ska komma från texten, ALDRIG från allmänkunskap. Lucia är t.ex. inte automatiskt 13 december och Nobeldagen inte
+  automatiskt 10 december – använd den dag förskolan skriver. Står ingen dag i texten: tidsuttryck "" och datum null.
+- "tidsuttryck" ska vara ordagrant citerat ur texten (t.ex. "fredag den 11/12", "på måndag och tisdag nästa vecka").
+- Relativa uttryck räknas från inläggets "skickat" (veckodag anges). "på torsdag"/"kommande torsdag" = första torsdagen
+  efter skickat-dagen. "nästa vecka" = veckan efter den vecka inlägget skickades. Flerdagars: datum = första, slut = sista.
+- typ: gor = föräldern ska göra, ta med, klä barnet särskilt eller anmäla något. stangt = stängt, planeringsdag, ändrade tider.
+  smitta = sjukdom/smitta på förskolan. handelse = aktivitet eller firande utan krav (Lucia, bokcafé, utflykt).
+  info = övrigt (veckobrev om vad barnen gjort).
+- Ett inlägg kan ha flera aktiviteter. Veckobrev som bara berättar: en rad med typ info. Inga hälsningsfraser.
+Svara ENDAST med JSON: {"inlagg":[...]}
+
+Inlägg:
+"""
+
+
+def extrahera_ai(poster, nyckel, modell):
+    ut = {}
+    for i in range(0, len(poster), 5):  # högst 5 inlägg per anrop
+        del_ = poster[i:i + 5]
+        data = [{"id": x["id"], "skickat": f"{x['datum'][:10]} ({VECKODAGAR[dt.date.fromisoformat(x['datum'][:10]).weekday()]})",
+                 "rubrik": x["rubrik"], "text": x["text"][:4000]} for x in del_]
+        svar = json_ur(ai_anrop(EXTRAHERA + json.dumps(data, ensure_ascii=False), nyckel, modell))
+        for x in svar.get("inlagg", []):
+            if x.get("id"):
+                ut[x["id"]] = x
+    return ut
+
+
+def extrahera_enkel(post):
+    """Utan AI: påminnelsemeningar blir aktiviteter, datum räknas ut ur meningen."""
+    pam = paminnelser(post["text"])
+    if pam:
+        return {"sammanfattning": pam[0][:90],
+                "aktiviteter": [{"aktivitet": m[:60], "tidsuttryck": m, "datum": None, "slut": None, "typ": "gor"} for m in pam[:3]]}
+    kort = forsta_mening(post["text"]) or post["rubrik"]
+    return {"sammanfattning": kort[:90], "aktiviteter": [{"aktivitet": post["rubrik"][:60], "tidsuttryck": "", "datum": None,
+                                                         "slut": None, "typ": "info"}]}
+
+
+def till_rader(post, tolkning):
+    """Gör om en tolkning till tabellrader. Koden kontrollerar datumen mot tidsuttrycket."""
+    skickat = dt.date.fromisoformat(post["datum"][:10])
+    rader = []
+    for n, a in enumerate(tolkning.get("aktiviteter", [])[:6]):
+        uttryck = str(a.get("tidsuttryck") or "")
+        k_start, k_slut = los_datum(uttryck, skickat)
+        try:
+            ai_start = dt.date.fromisoformat(a["datum"]) if a.get("datum") else None
+            ai_slut = dt.date.fromisoformat(a["slut"]) if a.get("slut") else None
+        except ValueError:
+            ai_start = ai_slut = None
+        if k_start:
+            start, slut = k_start, k_slut
+            if ai_start and ai_start != k_start:
+                logg(f"  datum: AI sa {ai_start}, tidsuttrycket ger {k_start} – använder {k_start}")
+        elif uttryck.strip() and ai_start:
+            start, slut = ai_start, ai_slut  # uttryck som koden inte kan tolka själv, t.ex. "efter jullovet"
+        else:
+            start = slut = None  # ingen tid i texten → inget gissat datum
+        typ = a.get("typ") if a.get("typ") in TYPER else "info"
+        rader.append({"rad": f"{post['id']}#{n}", "msg": post["id"], "skickat": skickat.isoformat(),
+                      "rubrik": post["rubrik"], "aktivitet": str(a.get("aktivitet") or post["rubrik"])[:80],
+                      "tidsuttryck": uttryck[:120], "start": start.isoformat() if start else None,
+                      "slut": (slut or start).isoformat() if start else None, "typ": typ, "barn": post["barn"]})
+    return rader
+
+
+# ---- Prioritet: räknas av koden vid varje körning ----
+def prioritera(rad, dag):
+    """Returnerar (prioritet, viktig) eller None om raden inte ska till gula rutan."""
+    start = dt.date.fromisoformat(rad["start"]) if rad.get("start") else None
+    slut = dt.date.fromisoformat(rad["slut"]) if rad.get("slut") else start
+    alder = (dag - dt.date.fromisoformat(rad["skickat"])).days
+    typ = rad["typ"]
+    if start and slut < dag:
+        return None
+    kvar = (start - dag).days if start else None
+    nara = start is not None and (start <= dag <= slut or kvar <= 1)
+    if nara and typ != "info":
+        return 1, True
+    if typ == "stangt" and start and kvar <= 14:
+        return 2, kvar <= 3
+    if typ == "smitta" and alder <= 5:
+        return 3, alder <= 2
+    if typ == "gor" and start and kvar <= 14:
+        return 4, False
+    if typ == "handelse" and start and kvar <= 14:
+        return 5, False
+    if typ == "gor" and not start and alder <= 5:
+        return 6, alder <= 1
+    return None
+
+
+def rensa_tabell(rader, dag):
+    """Släng rader som har passerat eller är gamla och odaterade."""
+    kvar = []
+    for r in rader:
+        alder = (dag - dt.date.fromisoformat(r["skickat"])).days
+        if r.get("slut") and dt.date.fromisoformat(r["slut"]) < dag:
             continue
-        ut.append({"rubrik": x["rubrik"], "kort": kort, "typ": typ, "barn": x["barn"],
-                   "galler_datum": galler, "skickat": x["datum"][:10], "tid": x["datum"]})
-    ut.sort(key=lambda x: x["tid"], reverse=True)  # senaste först
-    return ut[:8]
+        if not r.get("start") and alder > 14:
+            continue
+        if alder > 75:
+            continue
+        kvar.append(r)
+    return kvar
+
+
+def uppdatera_aktiviteter(poster, tillstand, dag, nyckel, modell):
+    """Tolka nya meddelanden, uppdatera tabellen, ta fram gula rutans punkter och Unikum-kortets innehåll."""
+    if tillstand.get("version") != TABELL_VERSION:
+        tillstand = {"version": TABELL_VERSION, "tolkade": {}, "rader": [], "sammanfattning": {}}
+    tolkade, rader, samm = tillstand["tolkade"], tillstand["rader"], tillstand["sammanfattning"]
+    nya = [p for p in poster if p["id"] not in tolkade]
+    logg(f"Aktiviteter: {len(nya)} nya meddelanden att tolka, {len(poster) - len(nya)} redan tolkade")
+    tolkningar = {}
+    if nya and nyckel:
+        try:
+            tolkningar = extrahera_ai(nya, nyckel, modell)
+            logg(f"AI: {len(tolkningar)} av {len(nya)} nya meddelanden tolkade")
+        except Exception as e:  # noqa: BLE001
+            logg("AI:", e)
+    for p in nya:
+        t = tolkningar.get(p["id"])
+        tillfallig = t is None and bool(nyckel)  # AI-fel: enkel tolkning nu, AI försöker igen nästa körning
+        t = t or extrahera_enkel(p)
+        rader = [r for r in rader if r["msg"] != p["id"]] + till_rader(p, t)
+        samm[p["id"]] = str(t.get("sammanfattning") or "")[:120]
+        if not tillfallig:
+            tolkade[p["id"]] = p["datum"][:10]
+    rader = rensa_tabell(rader, dag)
+    gransen = (dag - dt.timedelta(days=90)).isoformat()
+    tolkade = {k: v for k, v in tolkade.items() if v >= gransen}
+    samm = {k: v for k, v in samm.items() if k in tolkade}
+
+    # Gula rutan
+    kandidater = []
+    for r in rader:
+        pr = prioritera(r, dag)
+        if pr:
+            kandidater.append((pr[0], r.get("start") or "9999", -dt.date.fromisoformat(r["skickat"]).toordinal(), pr[1], r))
+    kandidater.sort(key=lambda x: x[:3])
+    punkter = []
+    for prio, _, _, viktig, r in kandidater[:3]:
+        nar = datum_text(dt.date.fromisoformat(r["start"]) if r.get("start") else None,
+                         dt.date.fromisoformat(r["slut"]) if r.get("slut") else None, dag)
+        akt = r["aktivitet"].rstrip(".")
+        punkter.append({"text": f"{nar[:1].upper() + nar[1:]}: {akt}" if nar else akt, "viktig": viktig})
+        logg(f"  gula rutan: prio {prio}, typ {r['typ']}, gäller {r.get('start') or '–'}, skickat {r['skickat']}")
+    logg(f"Aktiviteter: {len(rader)} rader i tabellen, {len(kandidater)} aktuella, {len(punkter)} i gula rutan")
+
+    # Unikum-kortet: kommande aktiviteter + senaste inläggen
+    kommande = []
+    for r in sorted([r for r in rader if r.get("start")], key=lambda r: r["start"]):
+        s_ = dt.date.fromisoformat(r["start"])
+        if (s_ - dag).days <= 30:
+            kommande.append({"aktivitet": r["aktivitet"], "nar": datum_text(s_, dt.date.fromisoformat(r["slut"]), dag),
+                             "typ": r["typ"], "barn": r["barn"]})
+    senaste = []
+    for p in sorted(poster, key=lambda p: p["datum"], reverse=True):
+        if (dag - dt.date.fromisoformat(p["datum"][:10])).days > 7:
+            continue
+        typer = {r["typ"] for r in rader if r["msg"] == p["id"]}
+        senaste.append({"rubrik": p["rubrik"], "kort": samm.get(p["id"]) or forsta_mening(p["text"]) or p["rubrik"],
+                        "typ": "gor" if typer & {"gor", "stangt"} else "info", "barn": p["barn"],
+                        "galler_datum": None, "skickat": p["datum"][:10], "tid": p["datum"]})
+    ny_tillstand = {"version": TABELL_VERSION, "tolkade": tolkade, "rader": rader, "sammanfattning": samm}
+    return punkter, kommande[:12], senaste[:8], ny_tillstand
 
 
 # ---------- Matsedel från skolmaten.se (kräver egen client token) ----------
@@ -580,16 +736,16 @@ def hamta_matsedel_pdf(adress, losen, dag, ai_nyckel=None, modell=None):
             logg(f"Matsedel: PDF med {len(text)} tecken, {len(meny)} dagar tolkade (vecka {veckor or '–'})")
             if dag in meny:
                 m.logout()
-                return meny[dag]
+                return meny[dag], meny
             if ai_nyckel:
                 svar = ai_meny(text, dag, ai_nyckel, modell)
                 if svar:
                     logg("Matsedel: dagen hittades med AI")
                     m.logout()
-                    return svar
+                    return svar, meny
     m.logout()
     logg(f"Matsedel: {dag} finns inte i någon PDF – dags att mejla en ny meny?")
-    return None
+    return None, {}
 
 
 # ---------- Kryptering (läses av docs/index.html med Web Crypto) ----------
@@ -599,6 +755,86 @@ def kryptera(obj, losen):
     ct = AESGCM(nyckel).encrypt(iv, json.dumps(obj, ensure_ascii=False).encode(), None)
     b = lambda x: base64.b64encode(x).decode()  # noqa: E731
     return {"v": 1, "iter": PBKDF2_ITER, "salt": b(salt), "iv": b(iv), "data": b(ct)}
+
+
+# ---------- Middagsförslag: en plan per vecka, sparas mellan körningarna ----------
+MIDDAG_PROMPT = """Du planerar vardagsmiddagar för en barnfamilj i Göteborg på västkusten. Det är {manad} {ar}.
+Barnen äter lunch på förskolan enligt menyn nedan. Föreslå EN middag per dag, måndag–fredag ({vecka}).
+
+Regler:
+1. Variation mot lunchen samma dag: inte samma huvudprotein eller typ av rätt (fisk till lunch → inte fisk till middag,
+   pasta till lunch → inte pasta). Sträva efter balans över veckan sett till både lunch och middag
+   (fisk/skaldjur, kyckling, kött, vegetariskt). Saknas lunch för en dag väljer du fritt.
+2. Säsong: välj själv grönsaker, rotfrukter, frukt och fisk/skaldjur som är i säsong i Sverige och på västkusten
+   just i {manad}. Varje middag ska innehålla minst en säsongsvara. Lista de säsongsvaror du utgått från.
+3. Måndag–torsdag: vardagsmat, ca 30–40 minuter, barnvänliga smaker.
+4. Fredag: något lite mer påkostat och festligt att se fram emot (t.ex. färska räkor, fisk i ugn med goda tillbehör).
+5. Inga recept. "forslag" max 60 tecken. "varfor" max 80 tecken, t.ex. "Säsongens grönkål – ingen fisk, lunchen var lax".
+{onskemal}
+Lunchmeny:
+{luncher}
+
+Svara ENDAST med JSON:
+{{"sasong":{{"gronsaker":["..."],"fisk":["..."]}},"dagar":[{{"datum":"YYYY-MM-DD","forslag":"...","varfor":"..."}}]}}"""
+
+
+def veckonyckel(d):
+    y, w, _ = d.isocalendar()
+    return f"{y}-V{w:02d}"
+
+
+def middagsplan(tidigare, dag, meny, nyckel, modell, reservmodell, onskemal=""):
+    """Behåller veckans plan om den finns, annars tas en ny fram (ett AI-anrop per vecka)."""
+    nyckel_v = veckonyckel(dag)
+    if tidigare and tidigare.get("vecka") == nyckel_v and not os.environ.get("NY_MIDDAGSPLAN"):
+        logg(f"Middag: behåller planen för {nyckel_v}")
+        return tidigare
+    if not nyckel:
+        logg("Middag: ingen ANTHROPIC_API_KEY – inga middagsförslag")
+        return tidigare if tidigare and tidigare.get("vecka") == nyckel_v else None
+    mandag = dag - dt.timedelta(days=dag.weekday())
+    dagar = [mandag + dt.timedelta(days=i) for i in range(5)]
+    luncher = "\n".join(f"{KORT_DAG[d.weekday()]} {d.isoformat()}: {meny.get(d) or 'okänd'}" for d in dagar)
+    prompt = MIDDAG_PROMPT.format(manad=MANADER[dag.month - 1], ar=dag.year,
+                                  vecka=f"{dagar[0].day}/{dagar[0].month}–{dagar[-1].day}/{dagar[-1].month}",
+                                  luncher=luncher, onskemal=(f"6. Familjens önskemål: {onskemal}" if onskemal else ""))
+    svar = None
+    for m in dict.fromkeys([modell, reservmodell]):
+        try:
+            svar = json_ur(ai_anrop(prompt, nyckel, m, max_tokens=2000))
+            logg(f"Middag: ny plan för {nyckel_v} (modell {m})")
+            break
+        except Exception as e:  # noqa: BLE001
+            logg(f"Middag: modell {m} misslyckades: {e}")
+    if not svar:
+        return tidigare if tidigare and tidigare.get("vecka") == nyckel_v else None
+    per_datum = {x.get("datum"): x for x in svar.get("dagar", [])}
+    plan = []
+    for i, d in enumerate(dagar):
+        x = per_datum.get(d.isoformat()) or (svar.get("dagar", [])[i] if i < len(svar.get("dagar", [])) else {})
+        plan.append({"datum": d.isoformat(), "forslag": str(x.get("forslag") or "")[:80],
+                     "varfor": str(x.get("varfor") or "")[:110], "lunch": meny.get(d)})
+    s_ = svar.get("sasong") or {}
+    return {"vecka": nyckel_v, "dagar": plan,
+            "sasong": {"gronsaker": [str(v) for v in s_.get("gronsaker", [])][:8], "fisk": [str(v) for v in s_.get("fisk", [])][:6]}}
+
+
+# ---------- Tillstånd: förra körningens data läses ur docs/data.json ----------
+def dekryptera(blob, losen):
+    salt, iv, ct = (base64.b64decode(blob[k]) for k in ("salt", "iv", "data"))
+    nyckel = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=blob["iter"]).derive(losen.encode())
+    return json.loads(AESGCM(nyckel).decrypt(iv, ct, None).decode())
+
+
+def las_tillstand(losen):
+    fil = ROT / "docs" / "data.json"
+    try:
+        return dekryptera(json.loads(fil.read_text(encoding="utf-8")), losen).get("_tillstand") or {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # noqa: BLE001
+        logg(f"Tillstånd: kunde inte läsa förra körningens data ({type(e).__name__}) – börjar om")
+        return {}
 
 
 def namnsdagar(dag, bevakade_text):
@@ -631,16 +867,24 @@ def las_barn(s):
 
 def main():
     # Hemligheter som klistrats in med radbrytning eller mellanslag i slutet ställer annars till det.
-    for k in ("GMAIL_ADRESS", "GMAIL_APPLOSENORD", "ANTHROPIC_API_KEY", "SKOLMATEN_TOKEN", "SKOLMATEN_SKOLA", "BARN", "NAMNSDAGAR"):
+    for k in ("GMAIL_ADRESS", "GMAIL_APPLOSENORD", "ANTHROPIC_API_KEY", "SKOLMATEN_TOKEN", "SKOLMATEN_SKOLA", "BARN",
+              "NAMNSDAGAR", "SIDANS_LOSENORD"):
         if os.environ.get(k):
             os.environ[k] = os.environ[k].strip()
+    losen = os.environ.get("SIDANS_LOSENORD")
+    if not losen:
+        sys.exit("SIDANS_LOSENORD saknas – lägg till den som hemlighet i GitHub.")
     inst = json.loads((ROT / "installningar.json").read_text(encoding="utf-8"))
+    ai_nyckel = os.environ.get("ANTHROPIC_API_KEY")
+    modell = inst.get("ai_modell", "claude-haiku-4-5")
     barn = las_barn(os.environ.get("BARN"))
     if not barn:
         logg("OBS: hemligheten BARN saknas eller har fel format. Exempel: Ella=Tryggheten Rosa;Nils=Viljan Gul")
+    gmail = (os.environ.get("GMAIL_ADRESS"), (os.environ.get("GMAIL_APPLOSENORD") or "").replace(" ", ""))
     nu = dt.datetime.now(TZ)
     dag, etikett = maldag(nu)
     fel = []
+    tillstand = las_tillstand(losen)
 
     timmar = None
     try:
@@ -648,43 +892,39 @@ def main():
     except Exception as e:  # noqa: BLE001
         fel.append("vader"); logg("Väder:", e)
 
-    unikum, punkter = [], None
-    if os.environ.get("GMAIL_ADRESS") and os.environ.get("GMAIL_APPLOSENORD"):
+    unikum, punkter, kommande = [], [], []
+    akt_tillstand = tillstand.get("aktiviteter") or {}
+    if all(gmail):
         try:
-            rå = hamta_unikum(os.environ["GMAIL_ADRESS"], os.environ["GMAIL_APPLOSENORD"].replace(" ", ""), barn)
-            logg(f"Unikum: {len(rå)} inlägg för barnens grupper")
-            ai = None
-            if rå and not os.environ.get("ANTHROPIC_API_KEY"):
+            poster = hamta_unikum(gmail[0], gmail[1], barn)
+            logg(f"Unikum: {len(poster)} inlägg för barnens grupper")
+            if not ai_nyckel:
                 logg("AI: ingen ANTHROPIC_API_KEY – använder enkel tolkning")
-            if rå and os.environ.get("ANTHROPIC_API_KEY"):
-                try:
-                    ai, punkter = ai_sammanfatta(rå, dag, os.environ["ANTHROPIC_API_KEY"], inst.get("ai_modell", "claude-haiku-4-5"))
-                    logg(f"AI: {len(ai)} av {len(rå)} Unikum-inlägg tolkade, {len(punkter)} punkter till gula rutan")
-                except Exception as e:  # noqa: BLE001
-                    fel.append("ai"); logg("AI:", e)
-            unikum = valj_inlagg(rå, ai, dag)
-            if punkter is not None:
-                fore = len(punkter)
-                punkter = filtrera_punkter(punkter, rå, dag)
-                if fore != len(punkter):
-                    logg(f"AI: {fore - len(punkter)} punkt(er) borttagna eftersom de gällde passerade datum")
+            punkter, kommande, unikum, akt_tillstand = uppdatera_aktiviteter(poster, akt_tillstand, dag, ai_nyckel, modell)
         except Exception as e:  # noqa: BLE001
             fel.append("unikum"); logg("Unikum/Gmail:", e)
 
-    matsedel = None
+    matsedel, meny = None, {}
     if os.environ.get("SKOLMATEN_TOKEN") and os.environ.get("SKOLMATEN_SKOLA"):
         try:
             matsedel = hamta_matsedel(os.environ["SKOLMATEN_TOKEN"], os.environ["SKOLMATEN_SKOLA"], dag)
         except Exception as e:  # noqa: BLE001
             fel.append("matsedel"); logg("Matsedel:", e)
-    if not matsedel and os.environ.get("GMAIL_ADRESS") and os.environ.get("GMAIL_APPLOSENORD"):
+    if all(gmail):
         try:
-            matsedel = hamta_matsedel_pdf(os.environ["GMAIL_ADRESS"], os.environ["GMAIL_APPLOSENORD"].replace(" ", ""), dag,
-                                          os.environ.get("ANTHROPIC_API_KEY"), inst.get("ai_modell", "claude-haiku-4-5"))
+            pdf_dag, meny = hamta_matsedel_pdf(gmail[0], gmail[1], dag, ai_nyckel, modell)
+            matsedel = matsedel or pdf_dag
         except ImportError:
             fel.append("matsedel"); logg("Matsedel: pdfplumber saknas – lägg till den på pip install-raden i workflow-filen")
         except Exception as e:  # noqa: BLE001
             fel.append("matsedel"); logg("Matsedel (PDF):", e)
+
+    middag = tillstand.get("middag")
+    try:
+        middag = middagsplan(middag, dag, meny, ai_nyckel, inst.get("ai_modell_middag", "claude-sonnet-4-5"), modell,
+                             inst.get("middag_onskemal", ""))
+    except Exception as e:  # noqa: BLE001
+        fel.append("middag"); logg("Middag:", e)
 
     namn_idag, namn_kommande = [], []
     try:
@@ -696,14 +936,14 @@ def main():
         "dag": dagtext(dag, etikett), "datum": dag.isoformat(),
         "relativ": etikett.lower() if etikett else "på " + VECKODAGAR[dag.weekday()], "hamtad": nu.strftime("%-d/%-m %H:%M"),
         "barn": [b["namn"] for b in barn], "lamning": inst["lamning"], "hamtning": inst["hamtning"],
-        "timmar": timmar, "namnsdag": namn_idag, "bevakade_namnsdagar": namn_kommande, "unikum": unikum, "unikum_punkter": punkter, "matsedel": matsedel, "fel": fel,
+        "timmar": timmar, "namnsdag": namn_idag, "bevakade_namnsdagar": namn_kommande,
+        "unikum": unikum, "unikum_punkter": punkter, "aktiviteter": kommande,
+        "matsedel": matsedel, "middag": middag, "fel": fel,
+        "_tillstand": {"aktiviteter": akt_tillstand, "middag": middag},
     }
-    losen = os.environ.get("SIDANS_LOSENORD")
-    if not losen:
-        sys.exit("SIDANS_LOSENORD saknas – lägg till den som hemlighet i GitHub.")
     (ROT / "docs" / "data.json").write_text(json.dumps(kryptera(innehall, losen)), encoding="utf-8")
-    logg(f"Klart: {innehall['dag']}, {len(timmar or [])} väder-timmar, {len(unikum)} Unikum-rader, "
-         f"matsedel {'ja' if matsedel else 'nej'}, fel: {fel or 'inga'}")
+    logg(f"Klart: {innehall['dag']}, {len(timmar or [])} väder-timmar, {len(punkter)} punkter i gula rutan, "
+         f"matsedel {'ja' if matsedel else 'nej'}, middag {'ja' if middag else 'nej'}, fel: {fel or 'inga'}")
 
 
 if __name__ == "__main__":
