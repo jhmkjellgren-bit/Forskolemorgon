@@ -769,6 +769,7 @@ def hamta_matsedel_pdf(adress, losen, dag, ai_nyckel=None, modell=None):
     typ, data = m.search(None, "X-GM-RAW", q)
     ids = data[0].split() if typ == "OK" and data and data[0] else []
     logg(f"Matsedel: {len(ids)} mejl med meny-PDF senaste 60 dagarna")
+    alla, nyaste_text = {}, None
     for i in reversed(ids[-5:]):  # nyaste först
         typ, d = m.fetch(i, "(RFC822)")
         if typ != "OK":
@@ -779,21 +780,24 @@ def hamta_matsedel_pdf(adress, losen, dag, ai_nyckel=None, modell=None):
             if del_.get_content_type() != "application/pdf" and not namn.endswith(".pdf"):
                 continue
             text = pdf_text(del_.get_payload(decode=True))
+            nyaste_text = nyaste_text or text
             meny = tolka_meny_text(text, dag)
             veckor = sorted({x.isocalendar()[1] for x in meny})
             logg(f"Matsedel: PDF med {len(text)} tecken, {len(meny)} dagar tolkade (vecka {veckor or '–'})")
-            if dag in meny:
-                m.logout()
-                return meny[dag], meny
-            if ai_nyckel:
-                svar = ai_meny(text, dag, ai_nyckel, modell)
-                if svar:
-                    logg("Matsedel: dagen hittades med AI")
-                    m.logout()
-                    return svar, meny
+            for k, v in meny.items():
+                alla.setdefault(k, v)  # nyaste PDF:en vinner om samma dag finns i flera
     m.logout()
+    if alla:
+        logg(f"Matsedel: menyn räcker t.o.m. {max(alla)}")
+    if dag in alla:
+        return alla[dag], alla
+    if ai_nyckel and nyaste_text:
+        svar = ai_meny(nyaste_text, dag, ai_nyckel, modell)
+        if svar:
+            logg("Matsedel: dagen hittades med AI")
+            return svar, alla
     logg(f"Matsedel: {dag} finns inte i någon PDF – dags att mejla en ny meny?")
-    return None, {}
+    return None, alla
 
 
 # ---------- Kryptering (läses av docs/index.html med Web Crypto) ----------
@@ -986,7 +990,7 @@ def main():
         "barn": [b["namn"] for b in barn], "lamning": inst["lamning"], "hamtning": inst["hamtning"],
         "timmar": timmar, "namnsdag": namn_idag, "bevakade_namnsdagar": namn_kommande,
         "unikum": unikum, "unikum_punkter": punkter, "aktiviteter": kommande,
-        "matsedel": matsedel, "middag": middag, "fel": fel,
+        "matsedel": matsedel, "meny_slut": max(meny).isoformat() if meny else None, "middag": middag, "fel": fel,
         "_tillstand": {"aktiviteter": akt_tillstand, "middag": middag},
     }
     (ROT / "docs" / "data.json").write_text(json.dumps(kryptera(innehall, losen)), encoding="utf-8")
