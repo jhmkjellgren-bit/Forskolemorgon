@@ -841,6 +841,8 @@ def middagsplan(tidigare, dag, meny, nyckel, modell, reservmodell, onskemal=""):
     if tidigare and tidigare.get("vecka") == nyckel_v and not os.environ.get("NY_MIDDAGSPLAN"):
         logg(f"Middag: behåller planen för {nyckel_v}")
         return tidigare
+    if os.environ.get("NY_MIDDAGSPLAN"):
+        logg("Middag: ny plan begärd via Run workflow")
     if not nyckel:
         logg("Middag: ingen ANTHROPIC_API_KEY – inga middagsförslag")
         return tidigare if tidigare and tidigare.get("vecka") == nyckel_v else None
