@@ -5,6 +5,11 @@ on:
     - cron: "40 3 * * 1-5"   # vardagar ca 04:40 (vinter) / 05:40 (sommar)
     - cron: "10 17 * * 0-4"  # sön–tor kväll ca 18:10 / 19:10, visar morgondagen
   workflow_dispatch:          # knappen "Run workflow" för att köra direkt
+    inputs:
+      ny_middagsplan:
+        description: "Gör en ny middagsplan för veckan"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -17,8 +22,8 @@ jobs:
   uppdatera:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install cryptography==43.0.3 pdfplumber==0.11.4
@@ -32,6 +37,7 @@ jobs:
           SKOLMATEN_TOKEN: ${{ secrets.SKOLMATEN_TOKEN }}
           SKOLMATEN_SKOLA: ${{ secrets.SKOLMATEN_SKOLA }}
           NAMNSDAGAR: ${{ secrets.NAMNSDAGAR }}
+          NY_MIDDAGSPLAN: ${{ inputs.ny_middagsplan && '1' || '' }}
         run: python script/uppdatera.py
       - name: Spara
         run: |
@@ -39,4 +45,5 @@ jobs:
           git config user.email "actions@users.noreply.github.com"
           git add docs/data.json
           git commit -m "Uppdatera morgonskärmen" || echo "Inget nytt"
+          git pull --rebase -X theirs origin main
           git push
